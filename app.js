@@ -1,4 +1,5 @@
 // Virtual Dress Try-On by Sreejith L. Browser-only live fitting.
+import {extract} from './extract.js';
 import {cutout} from './ai.js';
 import {transparent,refine,computeAnchors} from './garment.js';
 import {makeWarp} from './warp.js';
@@ -12,7 +13,7 @@ const ctx = canvas.getContext('2d');
 
 const stageSpinner = document.getElementById('stage-spinner');
 const stageSpinnerLabel = document.getElementById('stage-spinner-label');
-const dragHint = document.getElementById('drag-hint');
+
 
 const cameraErrorBanner = document.getElementById('camera-error-banner');
 const uploadErrorBanner = document.getElementById('upload-error-banner');
@@ -104,7 +105,7 @@ function computeAffineMatrix(src, dst) {
 // doesn't meaningfully hurt quality since the garment is displayed at
 // torso-size in the live view either way.
 // ---------------------------------------------------------------
-const MAX_DIMENSION = 1024;
+const MAX_DIMENSION = 1440;
 
 async function loadDownscaledCanvas(file, maxDimension = MAX_DIMENSION) {
   const bitmap = await createImageBitmap(file);
@@ -121,76 +122,8 @@ async function loadDownscaledCanvas(file, maxDimension = MAX_DIMENSION) {
 }
 
 // ---------------------------------------------------------------
-// Client-side background removal (fallback path) - no server, no ML
-// model. Flood-fills inward from the image border: any
-// border-connected region close to the sampled background color
-// becomes transparent. Works well for product photos shot on a plain
-// backdrop; will not cleanly cut out busy/textured backgrounds.
-// Operates in place on the canvas it's given and returns it.
-// ---------------------------------------------------------------
-const COLOR_THRESHOLD = 34;
-
-async function removeBackgroundFloodFill(sourceCanvas) {
-  const width = sourceCanvas.width;
-  const height = sourceCanvas.height;
-  const cctx = sourceCanvas.getContext('2d', { willReadFrequently: true });
-  const imageData = cctx.getImageData(0, 0, width, height);
-  const { data } = imageData;
-
-  const sample = (x, y) => {
-    const i = (y * width + x) * 4;
-    return [data[i], data[i + 1], data[i + 2]];
-  };
-
-  const corners = [sample(0, 0), sample(width - 1, 0), sample(0, height - 1), sample(width - 1, height - 1)];
-  const bg = corners.reduce(
-    (acc, s) => [acc[0] + s[0] / corners.length, acc[1] + s[1] / corners.length, acc[2] + s[2] / corners.length],
-    [0, 0, 0]
-  );
-
-  const isBackground = (x, y) => {
-    const i = (y * width + x) * 4;
-    const dr = data[i] - bg[0];
-    const dg = data[i + 1] - bg[1];
-    const db = data[i + 2] - bg[2];
-    return Math.sqrt(dr * dr + dg * dg + db * db) < COLOR_THRESHOLD;
-  };
-
-  const visited = new Uint8Array(width * height);
-  const stack = [];
-  const trySeed = (x, y) => {
-    if (x < 0 || y < 0 || x >= width || y >= height) return;
-    const idx = y * width + x;
-    if (visited[idx] || !isBackground(x, y)) return;
-    visited[idx] = 1;
-    stack.push(idx);
-  };
-
-  for (let x = 0; x < width; x++) {
-    trySeed(x, 0);
-    trySeed(x, height - 1);
-  }
-  for (let y = 0; y < height; y++) {
-    trySeed(0, y);
-    trySeed(width - 1, y);
-  }
-
-  while (stack.length) {
-    const idx = stack.pop();
-    const x = idx % width;
-    const y = (idx / width) | 0;
-    data[idx * 4 + 3] = 0;
-    trySeed(x + 1, y);
-    trySeed(x - 1, y);
-    trySeed(x, y + 1);
-    trySeed(x, y - 1);
-  }
-
-  cctx.putImageData(imageData, 0, 0);
-  return sourceCanvas;
-}
-
 const byId=id=>document.getElementById(id);
+const posture=byId('posture');
 const lengthSlider=byId('length'), widthSlider=byId('width');
 const toggle=byId('camera-toggle'), manual=byId('manual');
 const status=text=>{if(byId('live-state').textContent!==text)byId('live-state').textContent=text};
@@ -202,7 +135,7 @@ function stopCamera(){
   document.body.classList.remove('live');
   outline=1;ankleDistance=0;pendingJump=null;
   originalView=false;byId('compare').hidden=true;
-  session++; starting=false; state.isCameraReady=false;
+  session++; starting=false;byId('start-button').disabled=false; state.isCameraReady=false;
   video.srcObject?.getTracks().forEach(t=>t.stop());
   video.srcObject=null;
   ctx.clearRect(0,0,canvas.width,canvas.height);
@@ -215,8 +148,10 @@ function stopCamera(){
   updateControlsEnabled();
 }
 async function initCamera(){
+  if(starting||state.isCameraReady)return;
+  if(!poseLandmarker&&!posePending)posePending=initPose().finally(()=>posePending=null);
   const id=++session;
-  starting=true;toggle.hidden=false;toggle.textContent='Cancel';
+  starting=true;byId('start-button').disabled=true;toggle.hidden=false;toggle.textContent='Cancel';
   byId('start-live').hidden=true;
   stageSpinner.hidden=false;status('Waiting for camera permission…');
   hideBanner(cameraErrorBanner);
@@ -234,6 +169,7 @@ async function initCamera(){
     await video.play();
     if(id!==session)return;
     starting=false;state.isCameraReady=true;document.body.classList.add('live');
+    if(innerWidth<=800)canvas.scrollIntoView({block:'center'});
     toggle.textContent='Stop camera';stageSpinner.hidden=true;
     updateControlsEnabled();
     startRenderLoop(id);
@@ -260,7 +196,9 @@ const MODEL_URL =
 
 let poseLandmarker = null;
 
+let posePending;
 async function initPose() {
+  state.isPoseLoading=true;hideBanner(poseWarningBanner);
   try {
     const { PoseLandmarker, FilesetResolver } = await import(MEDIAPIPE_CDN_URL);
     const vision = await FilesetResolver.forVisionTasks(WASM_URL);
@@ -395,15 +333,16 @@ function startRenderLoop(id){
 function drawGarment([a,b,c,d],garment){
   const s=garment.anchors;
   const span=Math.hypot(b.x-a.x,b.y-a.y);
-  const ux=(b.x-a.x)/span,uy=(b.y-a.y)/span;
+  const angle=Math.atan2(b.y-a.y,b.x-a.x)+Number(posture.value)*Math.PI/180;
+  const ux=Math.cos(angle),uy=Math.sin(angle);
   const dx=(c.x+d.x-a.x-b.x)/2,dy=(c.y+d.y-a.y-b.y)/2;
   const height=bound(dy*ux-dx*uy,.7*span,2.1*span);
   const scale=state.manualScale;
-  const x=(a.x+b.x)/2+state.manualOffset.x*canvas.width+uy*span*.085;
-  const y=(a.y+b.y)/2+state.manualOffset.y*canvas.height-ux*span*.085;
+  const x=(a.x+b.x)/2+state.manualOffset.x*canvas.width+uy*span*(garment.pose?0:.085);
+  const y=(a.y+b.y)/2+state.manualOffset.y*canvas.height-ux*span*(garment.pose?0:.085);
   const hipX=bound(dx*ux+dy*uy,-span*.58,span*.58)*scale;
-  const hipY=(height+span*.085)*scale;
-  const fitWidth=Math.min(span*1.055*outline/s.shoulderWidth,span*1.29/s.torso);
+  const hipY=(height+span*(garment.pose?0:.085))*scale;
+  const fitWidth=Math.min(span*(garment.pose?1.01:1.055)*outline/s.shoulderWidth,span*(garment.pose?2.1:1.29)/s.torso);
   const fitLength=Math.min(hipY/scale/(s.hipY-s.y),fitWidth*1.2,
     (ankleDistance||height*2.95)/Math.max(1,s.hem-s.y));
   const sx=fitWidth*scale*Number(widthSlider.value)*(state.isFlipped?-1:1);
@@ -430,7 +369,7 @@ function toCanvasPoint(clientX, clientY) {
 }
 
 canvas.addEventListener('pointerdown', (e) => {
-  if (!activeGarment()) return;
+  if (!activeGarment() || !paused) return;
   canvas.setPointerCapture(e.pointerId);
   dragState = { start: toCanvasPoint(e.clientX, e.clientY), offset: { ...state.manualOffset } };
 });
@@ -451,14 +390,15 @@ canvas.addEventListener('pointercancel', endDrag);
 let uploads=Promise.resolve();
 function installCutout(file,result,existing,original){
   const anchors=computeAnchors(result);
+  if(file.pose)Object.assign(anchors,file.pose);
   const thumb=document.createElement('canvas');
-  const factor=120/Math.max(result.width,result.height);
+  const factor=300/Math.max(result.width,result.height);
   thumb.width=Math.max(1,Math.round(result.width*factor));
   thumb.height=Math.max(1,Math.round(result.height*factor));
   thumb.getContext('2d').drawImage(result,0,0,thumb.width,thumb.height);
   const garment=existing||{id:nextGarmentId++,name:file.name};
   if(original)garment.original=original;
-  Object.assign(garment,{canvas:result,anchors,thumbnailUrl:thumb.toDataURL()});
+  Object.assign(garment,{pose:file.pose,canvas:result,anchors,thumbnailUrl:thumb.toDataURL()});
   if(!existing){
     state.garments.push(garment);
     setActiveGarment(garment.id);
@@ -466,79 +406,101 @@ function installCutout(file,result,existing,original){
   return garment;
 }
 
-async function quickPreview(source,file){
-  const {width:w,height:h}=source;
-  const data=source.getContext('2d').getImageData(0,0,w,h).data;
-  // Require a consistent border before trying fast background removal.
-  for(let i=0;i<=12;i++){
-    const x=Math.round((w-1)*i/12),y=Math.round((h-1)*i/12);
-    for(const p of [x,w*(h-1)+x,y*w,y*w+w-1]){
-      if([0,1,2].some(k=>Math.abs(data[4*p+k]-data[k])>18))return;
-    }
-  }
-  const copy=document.createElement('canvas');
-  copy.width=w;copy.height=h;
-  copy.getContext('2d').drawImage(source,0,0);
-  await removeBackgroundFloodFill(copy);
-  if(transparent(copy)){
-    try{const item=installCutout(file,copy,null,source);item.refining=true;updateControlsEnabled();return item}catch{return undefined}
-  }
+async function photoAnchors(source){
+  let detector;
+  try{
+    const {PoseLandmarker,FilesetResolver}=await import(MEDIAPIPE_CDN_URL);
+    detector=await PoseLandmarker.createFromOptions(await FilesetResolver.forVisionTasks(WASM_URL),{
+      baseOptions:{modelAssetPath:MODEL_URL,delegate:'CPU'},runningMode:'IMAGE',numPoses:1
+    });
+    const pts=detector.detect(source).landmarks[0];
+    if(!pts)return;
+    const [a,b,c,d]=[11,12,23,24].map(i=>pts[i]);
+    const w=source.width,h=source.height;
+    const span=Math.abs(b.x-a.x)*w,y=(a.y+b.y)*h/2,hipY=(c.y+d.y)*h/2;
+    if(Math.min(a.visibility,b.visibility,c.visibility,d.visibility)<.48||span<w*.085||hipY-y<span*.7||hipY-y>span*2.3)return;
+    const angle=Math.atan2((b.y-a.y)*h*Math.sign(b.x-a.x),span);
+    if(Math.abs(angle)>.45)return;
+    return {center:(a.x+b.x)*w/2,y,shoulderWidth:Math.hypot(span,(b.y-a.y)*h),hipY,angle};
+  }catch(e){console.warn('Using cutout anchors',e)}
+  finally{detector?.close()}
 }
-function handleFiles(files){
+
+// Normalize the source shoulder line before applying the live shoulder angle.
+function levelPhoto(image,pose){
+  const out=document.createElement('canvas');
+  out.width=image.width;out.height=image.height;
+  const ctx=out.getContext('2d');
+  ctx.translate(pose.center,pose.y);ctx.rotate(-pose.angle);
+  ctx.drawImage(image,-pose.center,-pose.y);
+  return out;
+}
+function handleFiles(files,sample=false){
   const batch=Array.from(files);
+  const mode=sample?'worn':byId('mode').value;
   uploads=uploads.then(async()=>{
     const warnings=[];
     hideBanner(uploadErrorBanner);
+    const progress=text=>uploadSpinner.querySelector('.spinner__label').textContent=text;
     for(const file of batch){
       setUploading(true);
       try{
-        if(!['image/jpeg','image/png','image/jpg'].includes(file.type))throw Error('Choose JPG or PNG.');
+        if(!['image/jpeg','image/png','image/jpg','image/webp'].includes(file.type))throw Error('Choose JPG, PNG or WebP.');
         if(file.size>16e6)throw Error('File exceeds 16 MB.');
-        const source=await loadDownscaledCanvas(file);
-        let result=source, preview;
-        if(!transparent(source)){
-          preview=await quickPreview(source,file);
-          uploadSpinner.querySelector('.spinner__label').textContent=preview?'Live preview ready · refining edges…':'Removing background… First use downloads the model.';
-          try{
-            result=refine(await cutout(source),source);
-            if(!transparent(result))throw Error('No clear background');
-            computeAnchors(result);
-          }catch(error){
-            console.warn(error);
-            const copy=document.createElement('canvas');
-            copy.width=source.width;copy.height=source.height;
-            copy.getContext('2d').drawImage(source,0,0);
-            result=preview?.canvas||await removeBackgroundFloodFill(copy);
-            warnings.push(file.name+' — using plain-background removal. A transparent PNG gives cleaner edges.');
+        if(state.garments.length>=8)throw Error('Remove an item to make space.');
+        let source=await loadDownscaledCanvas(file);
+        let result,pose;
+        if(mode!=='flat'){
+          const parsed=await extract(source,progress);
+          result=parsed.canvas;
+          if(!result&&(mode==='worn'||parsed.wearer||(!transparent(source)&&await photoAnchors(source))))throw Error('No clear dress or top found. Try a front-facing photo with arms apart.');
+          if(result&&(mode==='worn'||parsed.wearer)){
+            progress('Finding shoulder seams…');
+            pose=await photoAnchors(source);
+            if(pose){
+              result=levelPhoto(result,pose);
+              source=levelPhoto(source,pose);
+            }
           }
         }
-        if(preview)preview.refining=false;
-        if(!preview||state.garments.includes(preview))installCutout(file,result,preview,source);
-      }catch(error){warnings.push(file.name+' — '+error.message)}
+        if(!result){
+          if(transparent(source))result=source;
+          else{
+            progress('Removing the background…');
+            result=refine(await cutout(source),source);
+            if(!transparent(result))throw Error('Try a clearer garment photo.');
+          }
+        }
+        installCutout({name:file.name,pose},result,null,source);
+      }catch(e){warnings.push(file.name+' — '+e.message)}
     }
     setUploading(false);
+    if(!warnings.length&&state.isCameraReady&&innerWidth<=800)byId('camera-canvas').scrollIntoView({block:'center'});
     if(warnings.length)showBanner(uploadErrorBanner,warnings.join(' '));
   });
+  return uploads;
 }
+
 function setActiveGarment(id){
   originalView=false;
   byId('compare').textContent='Show original';
   const old=activeGarment();
-  if(old)old.fit={offset:state.manualOffset,size:state.manualScale,width:widthSlider.value,length:lengthSlider.value,flip:state.isFlipped};
+  if(old)old.fit={offset:state.manualOffset,size:state.manualScale,width:widthSlider.value,length:lengthSlider.value,posture:posture.value,flip:state.isFlipped};
   state.activeGarmentId=id;
   const fit=activeGarment()?.fit;
   state.manualScale=fit?.size??1;sizeSlider.value=state.manualScale;
   state.manualOffset=fit?.offset??{x:0,y:0};
+  posture.value=fit?.posture??0;
   lengthSlider.value=fit?.length??1;widthSlider.value=fit?.width??1;
   state.isFlipped=flipCheckbox.checked=fit?.flip??false;
-  renderGarmentStrip();updateControlsEnabled();dragHint.hidden=!activeGarment();
+  renderGarmentStrip();updateControlsEnabled();
 }
 byId('remove').onclick=()=>{
   state.garments=state.garments.filter(o=>o!==activeGarment());
   setActiveGarment(state.garments.at(-1)?.id??null);
 };
 function renderGarmentStrip() {
-  const n=state.garments.length;
+  const n=state.garments.length;byId('closet').hidden=!n;
   byId('count').textContent=n+(n===1?' item':' items');
   byId('tip').hidden=!!n;
   byId('selected').hidden=!n;
@@ -567,7 +529,8 @@ dropzone.addEventListener('dragover', (e) => {
   dropzone.classList.add('dropzone--active');
 });
 dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dropzone--active'));
-dropzone.addEventListener('drop', (e) => {
+document.addEventListener('dragover',e=>e.preventDefault());
+document.addEventListener('drop', (e) => {
   e.preventDefault();
   dropzone.classList.remove('dropzone--active');
   if (e.dataTransfer.files?.length) handleFiles(e.dataTransfer.files);
@@ -589,7 +552,7 @@ flipCheckbox.addEventListener('change', (e) => {
 resetBtn.addEventListener('click', () => {
   state.manualOffset = { x: 0, y: 0 };
   state.manualScale = 1;
-  sizeSlider.value=widthSlider.value=lengthSlider.value='1';
+  sizeSlider.value=widthSlider.value=lengthSlider.value='1';posture.value=0;
   state.isFlipped=flipCheckbox.checked=false;
   percentages();
 });
@@ -603,7 +566,7 @@ snapshotBtn.onclick=()=>canvas.toBlob(blob=>{
 });
 function updateControlsEnabled() {
   const has = !!activeGarment();
-  byId('edit').disabled=!has||!!activeGarment()?.refining;
+  byId('setting-hint').hidden=has;byId('edit').disabled=!has||!!activeGarment()?.refining;
   byId('refit').disabled=!has;
   byId('compare').hidden=!has||!state.isCameraReady;
   for(const b of byId('arrows').children)b.disabled=!has;
@@ -611,7 +574,7 @@ function updateControlsEnabled() {
   sizeSlider.disabled = !has;
   flipCheckbox.disabled = !has;
   resetBtn.disabled = !has;
-  lengthSlider.disabled=widthSlider.disabled=byId('remove').disabled=!has;
+  posture.disabled=lengthSlider.disabled=widthSlider.disabled=byId('remove').disabled=!has;
   manual.disabled=!has||!state.isCameraReady||!poseLandmarker;
   snapshotBtn.disabled=!has||!state.isCameraReady;
 }
@@ -638,7 +601,9 @@ function setUploading(isUploading, isFirstModelLoad = false) {
 }
 
 let originalView=false;
+posture.oninput=percentages;
 function percentages(){
+  posture.nextElementSibling.textContent=posture.value+'°';
   for(const s of [sizeSlider,lengthSlider,widthSlider]){
     s.nextElementSibling.textContent=Math.round(s.value*100)+'%';
   }
@@ -646,7 +611,7 @@ function percentages(){
 for(const s of [sizeSlider,lengthSlider,widthSlider])s.addEventListener('input',percentages);
 byId('edit').onclick=()=>{
   const item=activeGarment();
-  edit(item,out=>installCutout(item,out,item));
+  byId("settings").close();edit(item,out=>installCutout(item,out,item));
 };
 byId('compare').onclick=()=>{
   originalView=!originalView;
@@ -663,5 +628,32 @@ for(const [dir,label,x,y] of [['←','left',-1,0],['↑','up',0,-1],['↓','down
   b.onclick=()=>{state.manualOffset.x+=x*.005;state.manualOffset.y+=y*.005};
   byId('arrows').append(b);
 }
-if(location.search==='?preview')stopCamera();else initCamera();
-initPose();
+const looks=[['scarlet','Scarlet poplin'],['polo','Midnight knit'],['linen','Butter linen']];
+let slide=0;
+function showLook(i){
+  slide=(i+looks.length)%looks.length;
+  const [file,name]=looks[slide];
+  byId('cover').src=file+'.webp';byId('cover').alt=name;
+  byId('look').textContent=name;byId('look-number').textContent='Look 0'+(slide+1)+' / 03';
+}
+byId('next').onclick=()=>showLook(slide+1);
+byId('prev').onclick=()=>showLook(slide-1);
+for(const b of document.querySelectorAll('[data-look]'))b.onclick=async()=>{
+  showLook(Number(b.dataset.look));
+  const [file,name]=looks[slide];
+  const cached=state.garments.find(g=>g.name===name);
+  if(cached){setActiveGarment(cached.id);return}
+  b.disabled=true;
+  try{
+    const res=await fetch(file+'.webp');
+    if(!res.ok)throw Error('Sample unavailable.');
+    await handleFiles([new File([await res.blob()],name,{type:'image/webp'})],true);
+  }catch(e){showBanner(uploadErrorBanner,e.message)}
+  finally{b.disabled=false}
+};
+byId('preferences').onclick=()=>byId('settings').showModal();
+byId('done').onclick=()=>byId('settings').close();
+byId('help').onclick=()=>byId('guide').showModal();
+stopCamera();
+renderGarmentStrip();
+

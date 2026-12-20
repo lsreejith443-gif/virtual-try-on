@@ -1,84 +1,61 @@
 <!doctype html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="description" content="Try on dresses live through your camera - upload a photo and see it fitted to your body in real time." />
-  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="style.css" />
-  <title>Virtual Dress Try-On 2.0 · Sreejith L</title>
-  <link rel="stylesheet" href="alpha.css" />
-</head>
-<body>
-  <div class="app-shell">
-    <header class="app-header">
-      <div class="app-header__brand">
-        <span class="logo" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M12 10a4 4 0 1 1 6 3l-2 1v2L3 23v2h26v-2L16 16"/></svg></span>
-        <div><h1>Virtual Dress Try-On</h1><span class="author">BY SREEJITH L</span></div>
-      </div>
-      <span class="version">2.0 ALPHA</span>
-    </header>
-
-    <div id="camera-error-banner" class="banner banner--error" role="alert" hidden></div>
-    <div id="upload-error-banner" class="banner banner--error" role="alert" hidden></div>
-    <div id="pose-warning-banner" class="banner banner--warning" role="alert" hidden>
-      Pose tracking couldn't load, so auto-fit is off for now. You can still drag and resize the garment manually.
-    </div>
-
-    <main class="main-layout">
-      <div class="camera-stage">
-        <div class="camera-stage__frame">
-          <video id="camera-video" playsinline muted style="display:none"></video>
-          <canvas id="camera-canvas" class="camera-canvas"></canvas>
-          <div id="start-live" hidden>
-            <svg class="cam-icon" viewBox="0 0 48 48" aria-hidden="true"><path d="M6 14h9l4-6h10l4 6h9q3 0 3 3v20q0 3-3 3H6q-3 0-3-3V17q0-3 3-3Z"/><circle cx="24" cy="26" r="8"/></svg>
-            <h2>Live fitting room</h2>
-            <p>Face the camera with your shoulders and hips in view.</p>
-            <button id="start-button" class="btn btn--primary">Start live camera</button>
-          </div>
-          <button id="compare" hidden>Show original</button>
-          <span class="viewfinder-corner viewfinder-corner--tl" aria-hidden="true"></span>
-          <span class="viewfinder-corner viewfinder-corner--tr" aria-hidden="true"></span>
-          <span class="viewfinder-corner viewfinder-corner--bl" aria-hidden="true"></span>
-          <span class="viewfinder-corner viewfinder-corner--br" aria-hidden="true"></span>
-          <div id="stage-spinner" class="spinner spinner--overlay">
-            <span class="spinner__ring" aria-hidden="true"></span>
-            <span id="stage-spinner-label" class="spinner__label">Starting camera…</span>
-          </div>
-        </div>
-        <div class="live-row">
-          <span id="live-state" role="status">Waiting for camera permission…</span>
-          <span class="privacy">Video stays on this device</span>
-          <button id="camera-toggle" class="btn btn--secondary">Cancel</button>
-        </div>
-        <p id="drag-hint" class="drag-hint" hidden>Drag on the video to reposition · use the size slider to resize</p>
-      </div>
-
-      <aside class="side-panel">
-        <section class="panel">
-          <div class="panel-top"><h2 class="panel__title">Your dresses</h2><span id="count">0 items</span></div>
-          <div id="dropzone" class="dropzone" role="button" tabindex="0">
-            <div id="dropzone-default">
-              <svg class="upload-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M3 15v4q0 2 2 2h14q2 0 2-2v-4"/></svg>
-              <span class="dropzone__title">Upload a dress photo</span><br />
-              <span class="dropzone__hint">Drop or browse · JPG or PNG · up to 16 MB</span>
-            </div>
-            <div id="upload-spinner" class="spinner spinner--inline" hidden>
-              <span class="spinner__ring" aria-hidden="true"></span>
-              <span class="spinner__label">Cutting out the background…</span>
-            </div>
-            <input id="file-input" type="file" accept="image/jpeg,image/jpg,image/png" multiple hidden />
-          </div>
-          <div id="garment-strip" class="garment-strip"></div>
-          <div id="selected" hidden><span id="item-name"></span><button id="edit">Edit edges</button><button id="remove">Remove</button></div>
-          <p class="tip" id="tip">Use a front-facing photo of the garment alone.</p>
-        </section>
-
-        <section class="panel">
-          <div class="panel-top"><h2 class="panel__title">Fit controls</h2><button id="refit" disabled>Auto-fit</button></div>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Virtual Dress Try-On 3.0 Beta · Sreejith L</title>
+<meta name="description" content="Try a dress or top from a photo in your live camera. Clothing segmentation and pose tracking run in your browser.">
+<link rel="stylesheet" href="studio.css">
+</head><body>
+<header><div class="brand">Virtual <i>Try-On</i></div><span class="version">3.0 Beta</span>
+<button id="preferences" aria-haspopup="dialog">Settings</button></header>
+<div id="camera-error-banner" class="banner" role="alert" hidden></div>
+<div id="upload-error-banner" class="banner" role="alert" hidden></div>
+<div id="pose-warning-banner" class="banner" role="alert" hidden>Pose tracking unavailable. Check your connection and reload, or adjust the fit in Settings.</div>
+<main>
+<section class="viewer" aria-label="Fitting mirror">
+<div class="frame">
+<video id="camera-video" playsinline muted hidden></video><canvas id="camera-canvas"></canvas>
+<div id="start-live">
+<img id="cover" src="scarlet.webp" alt="Scarlet poplin dress with puff sleeves">
+<div class="caption"><div><span id="look-number">Look 01 / 03</span><strong id="look">Scarlet poplin</strong></div>
+<button id="prev" aria-label="Previous look">‹</button><button id="next" aria-label="Next look">›</button></div>
+</div>
+<button id="compare" hidden>Show original</button>
+<div id="stage-spinner" hidden><span id="stage-spinner-label">Starting camera…</span></div>
+</div>
+<div class="live-row"><span id="live-state" role="status"></span><button id="camera-toggle" hidden>Stop camera</button></div>
+</section>
+<section class="studio">
+<h1>The fitting<br><i>room.</i></h1>
+<p class="intro">Choose a dress or top, even one worn by someone else. AI isolates the garment and fits it to your live camera view.</p>
+<div class="actions">
+<button id="start-button">Start camera</button>
+<button id="snapshot-btn" disabled>Save snapshot</button>
+<button id="dropzone"><span id="dropzone-default">Upload photo</span><span id="upload-spinner" hidden><span class="spinner__label"></span></span></button>
+</div>
+<input id="file-input" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden>
+<p id="tip">Drop a JPG, PNG or WebP here · Up to 16 MB</p>
+<div id="closet" hidden><div class="panel-top"><h2>Your wardrobe</h2><span id="count"></span></div>
+<div id="garment-strip"></div><div id="selected" hidden><span id="item-name"></span><button id="remove">Remove</button></div></div>
+<div class="panel-top choices"><h2>Try a look</h2></div>
+<div id="examples">
+<button data-look="0"><img src="scarlet.webp" alt="">Scarlet dress</button>
+<button data-look="1"><img src="polo.webp" alt="">Knit polo</button>
+<button data-look="2"><img src="linen.webp" alt="">Linen dress</button>
+</div>
+<p class="privacy">Your photos and video stay on this device.</p>
+</section>
+</main>
+<footer><span>Virtual Dress Try-On · Sreejith L</span><button id="help">How it works</button></footer>
+<dialog id="guide" aria-label="How it works"><h2>How it works</h2>
+<p>Use a clear, front-facing photo of one person or a garment alone. Keep hands, bags and hair clear of the fabric.</p>
+<p>SegFormer separates the dress or top. MediaPipe tracks your shoulders and hips to place it on your camera feed. The first session downloads the models.</p>
+<p>Step back until your hips are visible. Wear fitted clothing underneath. The preview layers visible fabric over your clothes, so hidden details, sizing and drape are approximate.</p>
+<p>Open Settings to refine the cutout or adjust the fit.</p><form method="dialog"><button>Got it</button></form></dialog>
+<dialog id="settings" aria-label="Settings"><div class="panel-top"><h2>Settings</h2><button id="done">Done</button></div>
+<p id="setting-hint">Select a garment to adjust its fit.</p>
+<label class="choice">Photo type <select id="mode"><option value="auto">Automatic</option><option value="worn">On a person</option><option value="flat">Garment alone</option></select></label>
+<button id="edit">Edit edges</button>
+<div class="panel-top"><h2 class="panel__title">Fit controls</h2><button id="refit" disabled>Auto-fit</button></div>
           <label class="control-row">
             <span>Size</span>
             <input id="size-slider" type="range" min="0.35" max="1.65" step="0.01" value="1" disabled /><output>100%</output>
@@ -91,6 +68,7 @@
             <span>Shoulders</span>
             <input id="width" type="range" min=".55" max="1.45" step=".01" value="1" disabled /><output>100%</output>
           </label>
+          <label class="control-row"><span>Posture</span><input id="posture" type="range" min="-18" max="18" step="1" value="0" disabled><output>0°</output></label>
           <div class="control-row"><span>Position</span><div id="arrows"></div></div>
           <label class="control-row control-row--checkbox">
             <input id="flip-checkbox" type="checkbox" disabled />
@@ -101,14 +79,8 @@
           </div>
           <div class="control-buttons">
             <button id="reset-btn" type="button" class="btn btn--secondary" disabled>Reset fit</button>
-            <button id="snapshot-btn" type="button" class="btn btn--primary" disabled>Save snapshot</button>
-          </div>
-        </section>
-      </aside>
-    </main>
-  </div>
-
-  <dialog id="edges" aria-labelledby="edge-title">
+            </div></dialog>
+<dialog id="edges" aria-labelledby="edge-title">
     <div class="panel-top"><h2 class="panel__title" id="edge-title">Edit edges</h2><button id="undo">Undo</button></div>
     <div class="tools"><button aria-pressed="true" id="erase">Erase</button><button aria-pressed="false" id="restore">Restore</button>
       <label>Brush <input type="range" id="brush" min="2" max="48" value="10"></label><output id="diameter">10 px</output></div>
