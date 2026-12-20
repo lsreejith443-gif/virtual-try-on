@@ -440,3 +440,15 @@ input {
     aspect-ratio: 3 / 4;
   }
 }
+
+/* Keep the original palette and camera frame. */
+.panel .panel__title, .panel .control-row {color:white}
+.live-row {width:100%; display:flex; align-items:center; justify-content:space-between; gap:12px; font-size:14px; font-weight:500}
+.live-row .btn {flex:none}
+.control-buttons + .control-buttons {margin-top:10px}
+.control-row input[type=range] {min-width:0}
+.camera-stage, .side-panel, .panel {min-width:0}
+.camera-canvas {object-fit:fill}
+#start-live {position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);white-space:nowrap;background:var(--blue-700)}
+@media (min-width:861px){.camera-stage{position:sticky;top:14px}}
+@media (max-width:500px){.app-shell{padding:16px 12px}.app-header h1{font-size:21px}.app-header{margin-bottom:16px}.instructions{font-size:13px}.main-layout{gap:14px}.btn{padding:10px 8px}}

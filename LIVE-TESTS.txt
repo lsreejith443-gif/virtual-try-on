@@ -1,0 +1,30 @@
+Virtual Dress Try-On 2.0 Alpha. Installed Chrome, simulated moving camera and brush events, real pose and cutout inference. No physical webcam.
+
+PASS camera live
+PASS WebGL active
+PASS body outline sampled
+PASS wardrobe count
+PASS edit edges
+PASS brush adjustment
+PASS 6px brush footprint at 84px
+PASS undo at 84px
+PASS restore at 84px
+PASS 6px brush footprint at 122px
+PASS undo at 122px
+PASS restore at 122px
+PASS narrow neckline scale guard
+PASS transparent clothing composited
+PASS hem below hip
+PASS moves with mirrored subject
+{"first":{"n":50362,"x":438.97482228664467,"bottom":624},"long":626,"short":{"n":36237,"x":293.26387394099953,"bottom":486},"value":"0.7","body":[{"x":388.5494088268935,"y":168.3497482329797},{"x":505.0059178538077,"y":170.23870684935142},{"x":416.6060819299242,"y":354.24633357406753},{"x":480.4528220524301,"y":353.66096756679696}],"outline":1.0775011535066221,"seams":{"center":199.5,"y":31.795200000000005,"shoulderWidth":276.48,"hipY":413.3376,"hem":948,"torso":192}}
+PASS hem visible and length independent
+PASS reset
+PASS compare original
+PASS nudge
+PASS auto fit reacquired
+PASS fast flat background preview
+PASS worker mask replaces quick preview
+PASS opaque clothing auto cutout
+PASS stop camera
+PASS denial recovery
+

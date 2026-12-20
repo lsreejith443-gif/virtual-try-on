@@ -9,16 +9,17 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="style.css" />
-  <title>Virtual Dress Try-On</title>
+  <title>Virtual Dress Try-On 2.0 · Sreejith L</title>
+  <link rel="stylesheet" href="alpha.css" />
 </head>
 <body>
   <div class="app-shell">
     <header class="app-header">
       <div class="app-header__brand">
-        <span class="app-header__mark" aria-hidden="true"></span>
-        <h1>Virtual Dress Try-On BY SREEJITH </h1>
+        <span class="logo" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M12 10a4 4 0 1 1 6 3l-2 1v2L3 23v2h26v-2L16 16"/></svg></span>
+        <div><h1>Virtual Dress Try-On</h1><span class="author">BY SREEJITH L</span></div>
       </div>
-      <p class="instructions">Upload a dress image to try it on - then step in front of your camera.Upload image of clothing only</p>
+      <span class="version">2.0 ALPHA</span>
     </header>
 
     <div id="camera-error-banner" class="banner banner--error" role="alert" hidden></div>
@@ -32,6 +33,13 @@
         <div class="camera-stage__frame">
           <video id="camera-video" playsinline muted style="display:none"></video>
           <canvas id="camera-canvas" class="camera-canvas"></canvas>
+          <div id="start-live" hidden>
+            <svg class="cam-icon" viewBox="0 0 48 48" aria-hidden="true"><path d="M6 14h9l4-6h10l4 6h9q3 0 3 3v20q0 3-3 3H6q-3 0-3-3V17q0-3 3-3Z"/><circle cx="24" cy="26" r="8"/></svg>
+            <h2>Live fitting room</h2>
+            <p>Face the camera with your shoulders and hips in view.</p>
+            <button id="start-button" class="btn btn--primary">Start live camera</button>
+          </div>
+          <button id="compare" hidden>Show original</button>
           <span class="viewfinder-corner viewfinder-corner--tl" aria-hidden="true"></span>
           <span class="viewfinder-corner viewfinder-corner--tr" aria-hidden="true"></span>
           <span class="viewfinder-corner viewfinder-corner--bl" aria-hidden="true"></span>
@@ -41,16 +49,22 @@
             <span id="stage-spinner-label" class="spinner__label">Starting camera…</span>
           </div>
         </div>
+        <div class="live-row">
+          <span id="live-state" role="status">Waiting for camera permission…</span>
+          <span class="privacy">Video stays on this device</span>
+          <button id="camera-toggle" class="btn btn--secondary">Cancel</button>
+        </div>
         <p id="drag-hint" class="drag-hint" hidden>Drag on the video to reposition · use the size slider to resize</p>
       </div>
 
       <aside class="side-panel">
         <section class="panel">
-          <h2 class="panel__title">Your dresses</h2>
+          <div class="panel-top"><h2 class="panel__title">Your dresses</h2><span id="count">0 items</span></div>
           <div id="dropzone" class="dropzone" role="button" tabindex="0">
             <div id="dropzone-default">
+              <svg class="upload-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M3 15v4q0 2 2 2h14q2 0 2-2v-4"/></svg>
               <span class="dropzone__title">Upload a dress photo</span><br />
-              <span class="dropzone__hint">Click to browse, or drag a JPG here</span>
+              <span class="dropzone__hint">Drop or browse · JPG or PNG · up to 16 MB</span>
             </div>
             <div id="upload-spinner" class="spinner spinner--inline" hidden>
               <span class="spinner__ring" aria-hidden="true"></span>
@@ -59,18 +73,32 @@
             <input id="file-input" type="file" accept="image/jpeg,image/jpg,image/png" multiple hidden />
           </div>
           <div id="garment-strip" class="garment-strip"></div>
+          <div id="selected" hidden><span id="item-name"></span><button id="edit">Edit edges</button><button id="remove">Remove</button></div>
+          <p class="tip" id="tip">Use a front-facing photo of the garment alone.</p>
         </section>
 
         <section class="panel">
-          <h2 class="panel__title">Fit controls</h2>
+          <div class="panel-top"><h2 class="panel__title">Fit controls</h2><button id="refit" disabled>Auto-fit</button></div>
           <label class="control-row">
             <span>Size</span>
-            <input id="size-slider" type="range" min="0.6" max="1.4" step="0.01" value="1" disabled />
+            <input id="size-slider" type="range" min="0.35" max="1.65" step="0.01" value="1" disabled /><output>100%</output>
           </label>
+          <label class="control-row">
+            <span>Length</span>
+            <input id="length" type="range" min=".55" max="1.45" step=".01" value="1" disabled /><output>100%</output>
+          </label>
+          <label class="control-row">
+            <span>Shoulders</span>
+            <input id="width" type="range" min=".55" max="1.45" step=".01" value="1" disabled /><output>100%</output>
+          </label>
+          <div class="control-row"><span>Position</span><div id="arrows"></div></div>
           <label class="control-row control-row--checkbox">
             <input id="flip-checkbox" type="checkbox" disabled />
-            <span>Flip garment horizontally</span>
+            <span>Flip horizontally</span>
           </label>
+          <div class="control-buttons">
+            <button id="manual" class="btn btn--secondary" disabled>Pause tracking</button>
+          </div>
           <div class="control-buttons">
             <button id="reset-btn" type="button" class="btn btn--secondary" disabled>Reset fit</button>
             <button id="snapshot-btn" type="button" class="btn btn--primary" disabled>Save snapshot</button>
@@ -80,6 +108,14 @@
     </main>
   </div>
 
+  <dialog id="edges" aria-labelledby="edge-title">
+    <div class="panel-top"><h2 class="panel__title" id="edge-title">Edit edges</h2><button id="undo">Undo</button></div>
+    <div class="tools"><button aria-pressed="true" id="erase">Erase</button><button aria-pressed="false" id="restore">Restore</button>
+      <label>Brush <input type="range" id="brush" min="2" max="48" value="10"></label><output id="diameter">10 px</output></div>
+    <div id="pad"><canvas id="editor"></canvas><span id="cursor"></span></div>
+    <p id="editor-status" role="status">Drag to adjust the cutout. The circle shows the brush size.</p>
+    <div class="control-buttons"><button class="btn btn--secondary" id="cancel">Cancel</button><button class="btn btn--primary" id="apply">Apply edges</button></div>
+  </dialog>
   <script type="module" src="app.js"></script>
 </body>
 </html>

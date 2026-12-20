@@ -1,9 +1,8 @@
-// Virtual Dress Try-On - plain JS, no build step.
-// MediaPipe is loaded straight from a CDN below; everything else here
-// is vanilla DOM/canvas code. Open this file's folder with any static
-// host (or index.html directly - see README.md for the one caveat on
-// that) and it runs as-is.
-
+// Virtual Dress Try-On by Sreejith L. Browser-only live fitting.
+import {cutout} from './ai.js';
+import {transparent,refine,computeAnchors} from './garment.js';
+import {makeWarp} from './warp.js';
+import {edit} from './editor.js';
 // ---------------------------------------------------------------
 // DOM references
 // ---------------------------------------------------------------
@@ -44,38 +43,11 @@ const state = {
 };
 
 let nextGarmentId = 1;
-let latestLandmarks = null; // updated by the pose-detection loop
 let smoothed = null; // exponentially-smoothed anchor triangle, for jitter-free tracking
 let dragState = null;
 
 function activeGarment() {
   return state.garments.find((g) => g.id === state.activeGarmentId) || null;
-}
-
-// ---------------------------------------------------------------
-// Pose landmark helpers
-// ---------------------------------------------------------------
-const POSE_LANDMARKS = { LEFT_SHOULDER: 11, RIGHT_SHOULDER: 12, LEFT_HIP: 23, RIGHT_HIP: 24 };
-const MIN_VISIBILITY = 0.3;
-
-// Extracts normalized (0-1) shoulder/hip-center coordinates from a raw
-// MediaPipe landmark array, or null if a person wasn't confidently
-// detected. Coordinates are in the *raw, unmirrored* video's
-// coordinate space - mirroring for the on-screen "selfie" view happens
-// later, in drawGarment().
-function getBodyAnchors(landmarks) {
-  if (!landmarks) return null;
-  const ls = landmarks[POSE_LANDMARKS.LEFT_SHOULDER];
-  const rs = landmarks[POSE_LANDMARKS.RIGHT_SHOULDER];
-  const lh = landmarks[POSE_LANDMARKS.LEFT_HIP];
-  const rh = landmarks[POSE_LANDMARKS.RIGHT_HIP];
-  if (!ls || !rs || !lh || !rh) return null;
-  if ((ls.visibility ?? 1) < MIN_VISIBILITY || (rs.visibility ?? 1) < MIN_VISIBILITY) return null;
-  return {
-    leftShoulder: { x: ls.x, y: ls.y },
-    rightShoulder: { x: rs.x, y: rs.y },
-    hipCenter: { x: (lh.x + rh.x) / 2, y: (lh.y + rh.y) / 2 }
-  };
 }
 
 function lerpPoint(a, b, t) {
@@ -218,112 +190,70 @@ async function removeBackgroundFloodFill(sourceCanvas) {
   return sourceCanvas;
 }
 
-// ---------------------------------------------------------------
-// ML-based background removal (primary path) - a real trained
-// segmentation model instead of a color heuristic, so it understands
-// "the main subject of this photo" regardless of background
-// complexity. Runs via Transformers.js (Hugging Face) + ONNX Runtime
-// Web, entirely client-side. Model: ormbg (IS-Net architecture,
-// Apache-2.0 licensed - no AGPL entanglement). ~30-40MB, downloaded
-// once and cached by the browser from then on.
-// ---------------------------------------------------------------
-const TRANSFORMERS_CDN_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.2.0';
-const ML_MODEL_ID = 'onnx-community/ormbg-ONNX';
+const byId=id=>document.getElementById(id);
+const lengthSlider=byId('length'), widthSlider=byId('width');
+const toggle=byId('camera-toggle'), manual=byId('manual');
+const status=text=>{if(byId('live-state').textContent!==text)byId('live-state').textContent=text};
+let session=0,starting=false,paused=false,lastSeen=0,missing=false;
+let warp;
+try{warp=makeWarp()}catch(error){console.warn('Using Canvas fitting',error)}
 
-let segmenterPromise = null;
-function getSegmenter() {
-  if (!segmenterPromise) {
-    segmenterPromise = (async () => {
-      const { pipeline } = await import(TRANSFORMERS_CDN_URL);
-      return pipeline('background-removal', ML_MODEL_ID);
-    })();
-  }
-  return segmenterPromise;
+function stopCamera(){
+  document.body.classList.remove('live');
+  outline=1;ankleDistance=0;pendingJump=null;
+  originalView=false;byId('compare').hidden=true;
+  session++; starting=false; state.isCameraReady=false;
+  video.srcObject?.getTracks().forEach(t=>t.stop());
+  video.srcObject=null;
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  stageSpinner.hidden=true;
+  byId('start-live').hidden=false;
+  smoothed=null;lastSeen=0;paused=false;missing=false;
+  manual.textContent='Pause tracking';
+  toggle.hidden=true;
+  status('Camera off');
+  updateControlsEnabled();
 }
-
-// Returns a canvas with the background made transparent, or throws if
-// the model can't be loaded/run (caller falls back to the flood fill).
-// Takes an already-downscaled canvas, not the raw file.
-async function removeBackgroundML(sourceCanvas) {
-  const segmenter = await getSegmenter();
-  const output = await segmenter(sourceCanvas);
-  const source = output.toCanvas(); // actually an OffscreenCanvas, not <canvas>
-
-  // Normalize to a real <canvas> element - OffscreenCanvas has no
-  // toDataURL(), which the rest of the app relies on for thumbnails,
-  // so without this the upload would succeed but crash one line later.
-  const canvas = document.createElement('canvas');
-  canvas.width = source.width;
-  canvas.height = source.height;
-  canvas.getContext('2d').drawImage(source, 0, 0);
-  return canvas;
-}
-
-function computeAnchors(garmentCanvas) {
-  const gctx = garmentCanvas.getContext('2d');
-  const { width, height } = garmentCanvas;
-  const { data } = gctx.getImageData(0, 0, width, height);
-
-  let minX = width, maxX = 0, minY = height, maxY = 0, found = false;
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      if (data[(y * width + x) * 4 + 3] > 10) {
-        found = true;
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-      }
-    }
-  }
-  if (!found) {
-    minX = 0; minY = 0; maxX = width; maxY = height;
-  }
-  return {
-    left: { x: minX, y: minY },
-    right: { x: maxX, y: minY },
-    bottomCenter: { x: (minX + maxX) / 2, y: maxY }
-  };
-}
-
-// ---------------------------------------------------------------
-// Camera
-// ---------------------------------------------------------------
-async function initCamera() {
-  if (!navigator.mediaDevices?.getUserMedia) {
-    showBanner(cameraErrorBanner, 'This browser does not support camera access. Try Chrome or Edge.');
-    return;
-  }
-  try {
+async function initCamera(){
+  const id=++session;
+  starting=true;toggle.hidden=false;toggle.textContent='Cancel';
+  byId('start-live').hidden=true;
+  stageSpinner.hidden=false;status('Waiting for camera permission…');
+  hideBanner(cameraErrorBanner);
+  try{
     const stream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
       audio: false
     });
-    video.srcObject = stream;
+
+    if(id!==session){stream.getTracks().forEach(t=>t.stop());return}
+    video.srcObject=stream;
+    stream.getVideoTracks()[0].onended=()=>{
+      if(id===session){stopCamera();status('Camera disconnected. Start again to reconnect.')}
+    };
     await video.play();
-    state.isCameraReady = true;
-    updateSpinner();
-    startRenderLoop();
-  } catch (err) {
-    console.error(err);
-    showBanner(
-      cameraErrorBanner,
-      'Camera access was denied or unavailable. Please allow camera permissions in your browser settings and reload the page.'
-    );
-    updateSpinner();
+    if(id!==session)return;
+    starting=false;state.isCameraReady=true;document.body.classList.add('live');
+    toggle.textContent='Stop camera';stageSpinner.hidden=true;
+    updateControlsEnabled();
+    startRenderLoop(id);
+  }catch(error){
+    if(id!==session)return;
+    stopCamera();
+    showBanner(cameraErrorBanner,error.name==='NotAllowedError'
+      ?'Camera access is blocked. Allow camera access in this site’s settings and click Start camera.'
+      :'No camera available. Check the connection and close any other app using the camera.');
   }
 }
-
-// ---------------------------------------------------------------
-// Pose tracking - MediaPipe is loaded straight from jsDelivr's CDN as
-// an ES module. Importing the bare package URL (rather than a
-// specific bundle file) is deliberate: jsDelivr resolves it to the
-// correct ESM entry point, which is the one combination that reliably
-// exposes named exports (PoseLandmarker, FilesetResolver) without a
-// bundler. Pinned to a specific version so this doesn't break under
-// you if a future release changes the API.
-// ---------------------------------------------------------------
-const MEDIAPIPE_CDN_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.0.1';
+toggle.onclick=()=>starting||state.isCameraReady?stopCamera():initCamera();
+byId('start-button').onclick=initCamera;
+window.addEventListener('pagehide',stopCamera);
+manual.onclick=()=>{
+  paused=!paused;
+  manual.textContent=paused?'Resume tracking':'Pause tracking';
+  if(!paused)lastSeen=0;
+};
+const MEDIAPIPE_CDN_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.0.1/+esm';
 const WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.0.1/wasm';
 const MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
@@ -339,7 +269,7 @@ async function initPose() {
       return PoseLandmarker.createFromOptions(vision, {
         baseOptions: { modelAssetPath: MODEL_URL, delegate },
         runningMode: 'VIDEO',
-        numPoses: 1
+        numPoses: 1, outputSegmentationMasks:true
       });
     }
 
@@ -352,118 +282,146 @@ async function initPose() {
     }
 
     state.isPoseLoading = false;
-    updateSpinner();
-    detectLoop();
+
+    updateControlsEnabled();
   } catch (err) {
     console.error(err);
     state.isPoseLoading = false;
-    updateSpinner();
+
     showBanner(poseWarningBanner, null, true);
   }
 }
 
-function detectLoop() {
-  let lastVideoTime = -1;
-  function tick() {
-    if (poseLandmarker && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
-      lastVideoTime = video.currentTime;
-      const result = poseLandmarker.detectForVideo(video, performance.now());
-      latestLandmarks = result.landmarks?.[0] ?? null;
-    }
-    requestAnimationFrame(tick);
+const bound=(x,min,max)=>Math.max(min,Math.min(max,x));
+let outline=1, ankleDistance=0, pendingJump=null;
+// Sample connected foreground runs across the upper body, ignoring detached arms.
+function measureOutline(mask,a,b,w,h,span){
+  if(!mask)return 1;
+  const data=mask.getAsFloat32Array(),mw=mask.width,mh=mask.height;
+  const center=Math.round((1-(a.x+b.x)/(2*w))*mw);
+  const widths=[];
+  for(const offset of [.03,.11,.2,.32]){
+    const row=Math.round(((a.y+b.y)/2+offset*span)*mh/h)*mw;
+    if(!(data[row+center]>.55))continue;
+    let l=center,r=center;
+    while(l>0&&data[row+l-1]>.55)l--;
+    while(r<mw-1&&data[row+r+1]>.55)r++;
+    const width=(r-l)*w/mw/span;
+    if(l>0&&r<mw-1&&width>.78&&width<1.72)widths.push(width);
   }
-  tick();
+  if(!widths.length)return 1;
+  widths.sort((x,y)=>x-y);
+  return bound(widths[Math.floor((widths.length-1)/2)]*.84,.89,1.13);
 }
-
-// ---------------------------------------------------------------
-// Render loop: draws the mirrored camera feed to canvas, then
-// composites the active garment on top via the affine transform.
-// ---------------------------------------------------------------
-function startRenderLoop() {
-  function drawFrame() {
-    const vw = video.videoWidth;
-    const vh = video.videoHeight;
-    if (vw && vh) {
-      if (canvas.width !== vw || canvas.height !== vh) {
-        canvas.width = vw;
-        canvas.height = vh;
-      }
-      ctx.save();
-      ctx.scale(-1, 1);
-      ctx.drawImage(video, -canvas.width, 0, canvas.width, canvas.height);
-      ctx.restore();
-
-      const g = activeGarment();
-      if (g) drawGarment(canvas.width, canvas.height, g);
+function track(points,now,w,h,mask){
+  const raw=[11,12,23,24].map(i=>points?.[i]);
+  if(raw.some(p=>!p||!Number.isFinite(p.x+p.y)||(p.visibility??1)<.48))return false;
+  let [a,b,c,d]=raw.map(p=>({x:(1-p.x)*w,y:p.y*h}));
+  if(a.x>b.x){[a,b]=[b,a];[c,d]=[d,c]}
+  const span=Math.hypot(b.x-a.x,b.y-a.y);
+  const height=(c.y+d.y-a.y-b.y)/2;
+  if(span<.055*w||b.x-a.x<span*.65||d.x<=c.x||height<span*.5||height>span*3.2)return false;
+  const target=[a,b,c,d];
+  const dt=now-lastSeen;
+  const fresh=!smoothed||!lastSeen||dt>400;
+  if(!fresh){
+    const old=Math.hypot(smoothed[1].x-smoothed[0].x,smoothed[1].y-smoothed[0].y);
+    if((span>old*1.27||span<old*.76)&&(!pendingJump||Math.abs(span-pendingJump)>span*.1)){
+      pendingJump=span;
+      return false;
     }
-    requestAnimationFrame(drawFrame);
   }
-  drawFrame();
+  pendingJump=null;
+  const measured=measureOutline(mask,a,b,w,h,span);
+  outline=fresh?measured:outline+.18*(measured-outline);
+  const ankles=[points[27],points[28]].filter(p=>p&&p.visibility>.65&&p.y<1);
+  const distance=ankles.length?Math.max(...ankles.map(p=>p.y*h))-(a.y+b.y)/2:0;
+  ankleDistance=distance>height*1.75?distance:0;
+  if(fresh)smoothed=target;
+  else{
+    const motion=Math.max(...target.map((p,i)=>Math.hypot(p.x-smoothed[i].x,p.y-smoothed[i].y)))/span;
+    const blend=1-Math.exp(-dt/bound(100-motion*500,25,100));
+    smoothed=target.map((p,i)=>lerpPoint(smoothed[i],p,blend));
+  }
+  lastSeen=now;return true;
 }
 
-function drawGarment(cw, ch, garment) {
-  const bodyAnchors = getBodyAnchors(latestLandmarks);
-
-  const fallback = {
-    leftShoulder: { x: cw * 0.63, y: ch * 0.32 },
-    rightShoulder: { x: cw * 0.37, y: ch * 0.32 },
-    hipCenter: { x: cw * 0.5, y: ch * 0.58 }
-  };
-
-  // Mirror the landmarks' x coordinate to match the mirrored video we
-  // just drew (MediaPipe runs on the raw, unmirrored frame).
-  const target = bodyAnchors
-    ? {
-        leftShoulder: { x: cw - bodyAnchors.leftShoulder.x * cw, y: bodyAnchors.leftShoulder.y * ch },
-        rightShoulder: { x: cw - bodyAnchors.rightShoulder.x * cw, y: bodyAnchors.rightShoulder.y * ch },
-        hipCenter: { x: cw - bodyAnchors.hipCenter.x * cw, y: bodyAnchors.hipCenter.y * ch }
+function startRenderLoop(id){
+  let previous=-1,detected=-Infinity;
+  function frame(now){
+    if(id!==session)return;
+    requestAnimationFrame(frame);
+    if(document.hidden||video.readyState<2)return;
+    const w=video.videoWidth,h=video.videoHeight;
+    if(!w||!h)return;
+    const rect=canvas.parentElement.getBoundingClientRect();
+    const ratio=rect.width/rect.height;
+    const cw=Math.round(Math.min(w,h*ratio)),ch=Math.round(Math.min(h,w/ratio));
+    if(!cw||!ch)return;
+    if(canvas.width!==cw||canvas.height!==ch){
+      canvas.width=cw;canvas.height=ch;
+      ctx.imageSmoothingQuality='high';
+    }
+    if(!paused&&poseLandmarker&&video.currentTime!==previous&&now-detected>=32){
+      previous=video.currentTime;detected=now;
+      try{
+        const result=poseLandmarker.detectForVideo(video,now);
+        try{missing=!track(result.landmarks[0],now,w,h,result.segmentationMasks?.[0])}
+        finally{result.segmentationMasks?.forEach(mask=>mask.close())}
+      }catch(e){
+        console.warn(e);poseLandmarker.close();poseLandmarker=null;
+        showBanner(poseWarningBanner,null,true);updateControlsEnabled();
       }
-    : smoothed || fallback;
-
-  const prev = smoothed || target;
-  const smoothing = 0.75;
-  smoothed = {
-    leftShoulder: lerpPoint(prev.leftShoulder, target.leftShoulder, 1 - smoothing),
-    rightShoulder: lerpPoint(prev.rightShoulder, target.rightShoulder, 1 - smoothing),
-    hipCenter: lerpPoint(prev.hipCenter, target.hipCenter, 1 - smoothing)
-  };
-
-  const centroid = {
-    x: (smoothed.leftShoulder.x + smoothed.rightShoulder.x + smoothed.hipCenter.x) / 3,
-    y: (smoothed.leftShoulder.y + smoothed.rightShoulder.y + smoothed.hipCenter.y) / 3
-  };
-  const applyManualAdjust = (p) => ({
-    x: centroid.x + (p.x - centroid.x) * state.manualScale + state.manualOffset.x,
-    y: centroid.y + (p.y - centroid.y) * state.manualScale + state.manualOffset.y
-  });
-
-  const dstPoints = [
-    applyManualAdjust(smoothed.leftShoulder),
-    applyManualAdjust(smoothed.rightShoulder),
-    applyManualAdjust(smoothed.hipCenter)
-  ];
-
-  // A front-facing garment photo has the wearer's LEFT side on the
-  // photo's RIGHT (just like looking at a person face-on) - so
-  // anchors.right pairs with the person's left shoulder, and vice
-  // versa. The flip toggle swaps this for garments that come out
-  // mirrored (e.g. an asymmetric logo).
-  const srcPoints = state.isFlipped
-    ? [garment.anchors.left, garment.anchors.right, garment.anchors.bottomCenter]
-    : [garment.anchors.right, garment.anchors.left, garment.anchors.bottomCenter];
-
-  const matrix = computeAffineMatrix(srcPoints, dstPoints);
-  if (!matrix) return;
-
-  ctx.save();
-  ctx.transform(matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f);
-  ctx.drawImage(garment.canvas, 0, 0);
-  ctx.restore();
+    }
+    const ox=(cw-w)/2,oy=(ch-h)/2;
+    ctx.save();ctx.translate(cw,0);ctx.scale(-1,1);
+    ctx.drawImage(video,ox,oy,w,h);ctx.restore();
+    const lost=poseLandmarker&&!paused&&missing&&(!lastSeen||now-lastSeen>280);
+    status(paused?'Tracking paused · drag to adjust':state.isPoseLoading?'Live · loading pose tracking…':
+      !poseLandmarker?'Live · manual fit':lost?'Show both shoulders and hips':smoothed?'Live · tracking':'Live · looking for shoulders');
+    const garment=activeGarment();
+    if(garment){
+      const body=smoothed?.map(p=>({x:p.x+ox,y:p.y+oy}))||
+        [[.33,.26],[.67,.26],[.38,.65],[.62,.65]].map(([x,y])=>({x:x*cw,y:y*ch}));
+      // Never leave a floating dress on an empty live feed.
+      const visible=paused||(!state.isPoseLoading&&(!poseLandmarker||(!lost&&smoothed)));
+      if(visible&&!originalView)drawGarment(body,garment);
+      snapshotBtn.disabled=!visible||originalView;
+    }
+  }
+  requestAnimationFrame(frame);
 }
 
-// ---------------------------------------------------------------
-// Manual drag-to-reposition on the canvas
-// ---------------------------------------------------------------
+function drawGarment([a,b,c,d],garment){
+  const s=garment.anchors;
+  const span=Math.hypot(b.x-a.x,b.y-a.y);
+  const ux=(b.x-a.x)/span,uy=(b.y-a.y)/span;
+  const dx=(c.x+d.x-a.x-b.x)/2,dy=(c.y+d.y-a.y-b.y)/2;
+  const height=bound(dy*ux-dx*uy,.7*span,2.1*span);
+  const scale=state.manualScale;
+  const x=(a.x+b.x)/2+state.manualOffset.x*canvas.width+uy*span*.085;
+  const y=(a.y+b.y)/2+state.manualOffset.y*canvas.height-ux*span*.085;
+  const hipX=bound(dx*ux+dy*uy,-span*.58,span*.58)*scale;
+  const hipY=(height+span*.085)*scale;
+  const fitWidth=Math.min(span*1.055*outline/s.shoulderWidth,span*1.29/s.torso);
+  const fitLength=Math.min(hipY/scale/(s.hipY-s.y),fitWidth*1.2,
+    (ankleDistance||height*2.95)/Math.max(1,s.hem-s.y));
+  const sx=fitWidth*scale*Number(widthSlider.value)*(state.isFlipped?-1:1);
+  const sy=fitLength*scale*Number(lengthSlider.value);
+  const taper=bound(Math.hypot(d.x-c.x,d.y-c.y)/span/.74,.79,1.21);
+  const params={origin:[x,y],axis:[ux,uy],scale:[sx,sy],hip:[hipX,hipY],seam:[s.center,s.y],taper};
+  if(warp){
+    try{if(warp(ctx,garment.canvas,params))return}catch(error){console.warn(error)}
+    warp=null;
+  }
+  // Original three-point affine solver for devices without WebGL2.
+  const src=[{x:s.center,y:s.y},{x:s.center+1,y:s.y},{x:s.center,y:s.y+hipY/sy}];
+  const dst=[{x,y},{x:x+ux*sx,y:y+uy*sx},{x:x+ux*hipX-uy*hipY,y:y+uy*hipX+ux*hipY}];
+  const m=computeAffineMatrix(src,dst);
+  if(!m)return;
+  ctx.save();ctx.setTransform(m.a,m.b,m.c,m.d,m.e,m.f);
+  ctx.drawImage(garment.canvas,0,0);ctx.restore();
+}
 function toCanvasPoint(clientX, clientY) {
   const rect = canvas.getBoundingClientRect();
   const scaleX = canvas.width / rect.width;
@@ -480,8 +438,8 @@ canvas.addEventListener('pointermove', (e) => {
   if (!dragState) return;
   const p = toCanvasPoint(e.clientX, e.clientY);
   state.manualOffset = {
-    x: dragState.offset.x + (p.x - dragState.start.x),
-    y: dragState.offset.y + (p.y - dragState.start.y)
+    x: dragState.offset.x + (p.x - dragState.start.x)/canvas.width,
+    y: dragState.offset.y + (p.y - dragState.start.y)/canvas.height
   };
 });
 function endDrag() {
@@ -490,56 +448,101 @@ function endDrag() {
 canvas.addEventListener('pointerup', endDrag);
 canvas.addEventListener('pointercancel', endDrag);
 
-// ---------------------------------------------------------------
-// Upload handling
-// ---------------------------------------------------------------
-async function handleFiles(fileList) {
-  const files = Array.from(fileList).filter((f) => f.type.startsWith('image/'));
-  if (files.length === 0) {
-    showBanner(uploadErrorBanner, 'Please upload a JPG or PNG image of a dress.');
-    return;
-  }
-  hideBanner(uploadErrorBanner);
-  setUploading(true, !segmenterPromise);
-  try {
-    for (const file of files) {
-      const sourceCanvas = await loadDownscaledCanvas(file);
-      let garmentCanvas;
-      try {
-        garmentCanvas = await removeBackgroundML(sourceCanvas);
-      } catch (mlErr) {
-        console.warn('ML background removal unavailable, using flood-fill fallback:', mlErr);
-        garmentCanvas = await removeBackgroundFloodFill(sourceCanvas);
-      }
-      const anchors = computeAnchors(garmentCanvas);
-      const thumbnailUrl = garmentCanvas.toDataURL('image/png');
-      const id = nextGarmentId++;
-      state.garments.push({ id, name: file.name, canvas: garmentCanvas, anchors, thumbnailUrl });
-      setActiveGarment(id);
-      state.manualOffset = { x: 0, y: 0 };
-      state.manualScale = 1;
-      state.isFlipped = false;
-      sizeSlider.value = '1';
-      flipCheckbox.checked = false;
+let uploads=Promise.resolve();
+function installCutout(file,result,existing,original){
+  const anchors=computeAnchors(result);
+  const thumb=document.createElement('canvas');
+  const factor=120/Math.max(result.width,result.height);
+  thumb.width=Math.max(1,Math.round(result.width*factor));
+  thumb.height=Math.max(1,Math.round(result.height*factor));
+  thumb.getContext('2d').drawImage(result,0,0,thumb.width,thumb.height);
+  const garment=existing||{id:nextGarmentId++,name:file.name};
+  if(original)garment.original=original;
+  Object.assign(garment,{canvas:result,anchors,thumbnailUrl:thumb.toDataURL()});
+  if(!existing){
+    state.garments.push(garment);
+    setActiveGarment(garment.id);
+  }else {renderGarmentStrip();updateControlsEnabled()}
+  return garment;
+}
+
+async function quickPreview(source,file){
+  const {width:w,height:h}=source;
+  const data=source.getContext('2d').getImageData(0,0,w,h).data;
+  // Require a consistent border before trying fast background removal.
+  for(let i=0;i<=12;i++){
+    const x=Math.round((w-1)*i/12),y=Math.round((h-1)*i/12);
+    for(const p of [x,w*(h-1)+x,y*w,y*w+w-1]){
+      if([0,1,2].some(k=>Math.abs(data[4*p+k]-data[k])>18))return;
     }
-    renderGarmentStrip();
-    updateControlsEnabled();
-  } catch (err) {
-    console.error(err);
-    showBanner(uploadErrorBanner, `Something went wrong processing that image (${err.message || err}). Try a different photo.`);
-  } finally {
-    setUploading(false);
+  }
+  const copy=document.createElement('canvas');
+  copy.width=w;copy.height=h;
+  copy.getContext('2d').drawImage(source,0,0);
+  await removeBackgroundFloodFill(copy);
+  if(transparent(copy)){
+    try{const item=installCutout(file,copy,null,source);item.refining=true;updateControlsEnabled();return item}catch{return undefined}
   }
 }
-
-function setActiveGarment(id) {
-  state.activeGarmentId = id;
-  renderGarmentStrip();
-  updateControlsEnabled();
-  dragHint.hidden = !activeGarment();
+function handleFiles(files){
+  const batch=Array.from(files);
+  uploads=uploads.then(async()=>{
+    const warnings=[];
+    hideBanner(uploadErrorBanner);
+    for(const file of batch){
+      setUploading(true);
+      try{
+        if(!['image/jpeg','image/png','image/jpg'].includes(file.type))throw Error('Choose JPG or PNG.');
+        if(file.size>16e6)throw Error('File exceeds 16 MB.');
+        const source=await loadDownscaledCanvas(file);
+        let result=source, preview;
+        if(!transparent(source)){
+          preview=await quickPreview(source,file);
+          uploadSpinner.querySelector('.spinner__label').textContent=preview?'Live preview ready · refining edges…':'Removing background… First use downloads the model.';
+          try{
+            result=refine(await cutout(source),source);
+            if(!transparent(result))throw Error('No clear background');
+            computeAnchors(result);
+          }catch(error){
+            console.warn(error);
+            const copy=document.createElement('canvas');
+            copy.width=source.width;copy.height=source.height;
+            copy.getContext('2d').drawImage(source,0,0);
+            result=preview?.canvas||await removeBackgroundFloodFill(copy);
+            warnings.push(file.name+' — using plain-background removal. A transparent PNG gives cleaner edges.');
+          }
+        }
+        if(preview)preview.refining=false;
+        if(!preview||state.garments.includes(preview))installCutout(file,result,preview,source);
+      }catch(error){warnings.push(file.name+' — '+error.message)}
+    }
+    setUploading(false);
+    if(warnings.length)showBanner(uploadErrorBanner,warnings.join(' '));
+  });
 }
-
+function setActiveGarment(id){
+  originalView=false;
+  byId('compare').textContent='Show original';
+  const old=activeGarment();
+  if(old)old.fit={offset:state.manualOffset,size:state.manualScale,width:widthSlider.value,length:lengthSlider.value,flip:state.isFlipped};
+  state.activeGarmentId=id;
+  const fit=activeGarment()?.fit;
+  state.manualScale=fit?.size??1;sizeSlider.value=state.manualScale;
+  state.manualOffset=fit?.offset??{x:0,y:0};
+  lengthSlider.value=fit?.length??1;widthSlider.value=fit?.width??1;
+  state.isFlipped=flipCheckbox.checked=fit?.flip??false;
+  renderGarmentStrip();updateControlsEnabled();dragHint.hidden=!activeGarment();
+}
+byId('remove').onclick=()=>{
+  state.garments=state.garments.filter(o=>o!==activeGarment());
+  setActiveGarment(state.garments.at(-1)?.id??null);
+};
 function renderGarmentStrip() {
+  const n=state.garments.length;
+  byId('count').textContent=n+(n===1?' item':' items');
+  byId('tip').hidden=!!n;
+  byId('selected').hidden=!n;
+  byId('item-name').textContent=activeGarment()?.name||'';
   garmentStrip.innerHTML = '';
   for (const g of state.garments) {
     const btn = document.createElement('button');
@@ -557,7 +560,7 @@ function renderGarmentStrip() {
 
 dropzone.addEventListener('click', () => fileInput.click());
 dropzone.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') fileInput.click();
+  if (e.key === 'Enter'||e.key===' ') {e.preventDefault(); fileInput.click();}
 });
 dropzone.addEventListener('dragover', (e) => {
   e.preventDefault();
@@ -586,21 +589,31 @@ flipCheckbox.addEventListener('change', (e) => {
 resetBtn.addEventListener('click', () => {
   state.manualOffset = { x: 0, y: 0 };
   state.manualScale = 1;
-  sizeSlider.value = '1';
-});
-snapshotBtn.addEventListener('click', () => {
-  const link = document.createElement('a');
-  link.download = `try-on-${Date.now()}.png`;
-  link.href = canvas.toDataURL('image/png');
-  link.click();
+  sizeSlider.value=widthSlider.value=lengthSlider.value='1';
+  state.isFlipped=flipCheckbox.checked=false;
+  percentages();
 });
 
+snapshotBtn.onclick=()=>canvas.toBlob(blob=>{
+  if(!blob)return;
+  const link=document.createElement('a');
+  link.download='try-on-'+Date.now()+'.png';
+  link.href=URL.createObjectURL(blob);link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),10000);
+});
 function updateControlsEnabled() {
   const has = !!activeGarment();
+  byId('edit').disabled=!has||!!activeGarment()?.refining;
+  byId('refit').disabled=!has;
+  byId('compare').hidden=!has||!state.isCameraReady;
+  for(const b of byId('arrows').children)b.disabled=!has;
+  percentages();
   sizeSlider.disabled = !has;
   flipCheckbox.disabled = !has;
   resetBtn.disabled = !has;
-  snapshotBtn.disabled = !has;
+  lengthSlider.disabled=widthSlider.disabled=byId('remove').disabled=!has;
+  manual.disabled=!has||!state.isCameraReady||!poseLandmarker;
+  snapshotBtn.disabled=!has||!state.isCameraReady;
 }
 
 // ---------------------------------------------------------------
@@ -623,20 +636,32 @@ function setUploading(isUploading, isFirstModelLoad = false) {
       : 'Analyzing image…';
   }
 }
-function updateSpinner() {
-  if (!state.isCameraReady) {
-    stageSpinnerLabel.textContent = 'Starting camera…';
-    stageSpinner.hidden = false;
-  } else if (state.isPoseLoading) {
-    stageSpinnerLabel.textContent = 'Loading pose model…';
-    stageSpinner.hidden = false;
-  } else {
-    stageSpinner.hidden = true;
+
+let originalView=false;
+function percentages(){
+  for(const s of [sizeSlider,lengthSlider,widthSlider]){
+    s.nextElementSibling.textContent=Math.round(s.value*100)+'%';
   }
 }
-
-// ---------------------------------------------------------------
-// Boot
-// ---------------------------------------------------------------
-initCamera();
+for(const s of [sizeSlider,lengthSlider,widthSlider])s.addEventListener('input',percentages);
+byId('edit').onclick=()=>{
+  const item=activeGarment();
+  edit(item,out=>installCutout(item,out,item));
+};
+byId('compare').onclick=()=>{
+  originalView=!originalView;
+  byId('compare').textContent=originalView?'Show garment':'Show original';
+};
+byId('refit').onclick=()=>{
+  resetBtn.click();paused=false;lastSeen=0;smoothed=null;
+  manual.textContent='Pause tracking';
+  originalView=false;byId('compare').textContent='Show original';
+};
+for(const [dir,label,x,y] of [['←','left',-1,0],['↑','up',0,-1],['↓','down',0,1],['→','right',1,0]]){
+  const b=document.createElement('button');
+  b.textContent=dir;b.setAttribute('aria-label','Move '+label);b.disabled=true;
+  b.onclick=()=>{state.manualOffset.x+=x*.005;state.manualOffset.y+=y*.005};
+  byId('arrows').append(b);
+}
+if(location.search==='?preview')stopCamera();else initCamera();
 initPose();
